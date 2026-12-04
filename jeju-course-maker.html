@@ -850,6 +850,15 @@ function typeOf(item) {
   if ((item.category||'').includes('카페') || (item.category||'').includes('베이커리') || (item.subcategory||'').includes('카페')) return '카페';
   return '명소';
 }
+
+/* [수정] 식사용 식당인지 판단: 카페·베이커리·LP카페·바(BAR)는 식사 슬롯에서 제외 */
+function isMealItem(item) {
+  const t = typeOf(item);
+  if (t === '카페' || t === 'LP카페') return false;
+  if ((item.category || '').includes('BAR')) return false;
+  return true;
+}
+
 function isMealTime(timeStr) {
   const h = parseFloat(timeStr.replace(':','.'));
   return (h >= 11 && h <= 14) || (h >= 17.3 && h <= 20.3);
@@ -893,14 +902,16 @@ function suggestRoute() {
     return [...sel, ...rest];
   };
   const attrPool = bySel(places.filter(p => p.category !== '숙소' && p.region !== '우도'));
-  const mealPool = bySel(restaurants.filter(r => r.region !== '우도'));
+  // [수정] 식사 슬롯에는 식당만, 오후 카페 슬롯에는 카페만 쓰도록 목록을 분리
+  const mealPool = bySel(restaurants.filter(r => r.region !== '우도' && isMealItem(r)));
+  const cafePool = bySel(restaurants.filter(r => r.region !== '우도' && typeOf(r) === '카페'));
   const lodgePool = bySel(places.filter(p => p.category === '숙소'));
   const udoAll = bySel([...places.filter(p=>p.region==='우도'), ...restaurants.filter(r=>r.region==='우도')]);
 
   const used = new Set();
   const hasUdoFav = udoAll.some(x => state.selected.has(x.name));
   const udoDayIdx = hasUdoFav ? (state.plan.length > 1 ? 1 : 0) : -1;
-  let ai=0, mi=0, li=0, ui=0;
+  let ai=0, mi=0, li=0, ui=0, ci=0;
 
   state.plan.forEach((day, dIdx) => {
     const isUdo = dIdx === udoDayIdx;
@@ -912,6 +923,10 @@ function suggestRoute() {
       } else if (isMealTime(slot.time)) {
         while (mi < mealPool.length && used.has(mealPool[mi].name)) mi++;
         if (mi < mealPool.length) item = mealPool[mi++];
+      } else if (slot.time === '15:00' && state.themes.includes('카페')) {
+        // [수정] 식사 후 오후 시간: '카페' 테마를 골랐을 때만 카페를 배치
+        while (ci < cafePool.length && used.has(cafePool[ci].name)) ci++;
+        if (ci < cafePool.length) item = cafePool[ci++];
       } else {
         while (ai < attrPool.length && used.has(attrPool[ai].name)) ai++;
         if (ai < attrPool.length) item = attrPool[ai++];
@@ -1132,7 +1147,8 @@ function autoFillEmpty() {
   const used = new Set();
   state.plan.forEach(d => d.slots.forEach(s => { if (s.item) used.add(s.item.name); }));
   const attrPool = places.filter(p => p.category !== '숙소' && p.region !== '우도' && !used.has(p.name)).sort((a,b)=>combinedScore(a)-combinedScore(b));
-  const mealPool = restaurants.filter(r => r.region !== '우도' && !used.has(r.name)).sort((a,b)=>combinedScore(a)-combinedScore(b));
+  // [수정] 빈칸 자동 채우기에서도 식사 슬롯에는 식당만 사용
+  const mealPool = restaurants.filter(r => r.region !== '우도' && !used.has(r.name) && isMealItem(r)).sort((a,b)=>combinedScore(a)-combinedScore(b));
   let ai=0, mi=0;
   state.plan.forEach(day => {
     day.slots.forEach(slot => {
@@ -1155,6 +1171,9 @@ function buildPrompt() {
     slots: day.slots.map(s => ({ id: s.id, time: s.time, filled: s.item ? s.item.name : null }))
   }));
   const { restaurants, places } = filterData();
+  // [수정] AI에게도 식당과 카페·명소 목록을 분리해서 전달
+  const meals = restaurants.filter(isMealItem);
+  const cafes = restaurants.filter(r => !isMealItem(r));
 
   return `너는 제주도 여행 계획표를 다듬어주는 어시스턴트야. 아래 지침을 반드시 지켜.
 
@@ -1167,15 +1186,15 @@ ${JSON.stringify(planSummary)}
 
 [규칙]
 1. "filled"가 null이 아닌 슬롯은 절대 다른 장소로 바꾸지 마. id와 이름 그대로 유지해.
-2. "filled"가 null인 빈 슬롯만 아래 장소 목록에서 골라 채워. 이미 다른 슬롯에 쓰인 이름은 중복해서 쓰지 마. 시간대가 점심/저녁 근처면 맛집 목록에서, 그 외엔 명소/카페 목록에서 골라.
+2. "filled"가 null인 빈 슬롯만 아래 장소 목록에서 골라 채워. 이미 다른 슬롯에 쓰인 이름은 중복해서 쓰지 마. 식사 시간대(11~14시, 17:30~20:30)는 반드시 [식당 목록]에서만, 그 외 시간대는 [카페·명소 목록]에서 골라.
 3. 절대 목록에 없는 실제 지명이나 가게 이름을 지어내지 마.
 4. 모든 슬롯(채워진 것 포함)에 대해 자연스럽고 구체적인 한 줄 추천 이유(note, 20~30자)를 새로 써줘.
 
-[이용 가능한 장소 목록 - 맛집/카페]
-${JSON.stringify(restaurants)}
+[이용 가능한 장소 목록 - 식당]
+${JSON.stringify(meals)}
 
-[이용 가능한 장소 목록 - 명소/숙소]
-${JSON.stringify(places)}
+[이용 가능한 장소 목록 - 카페·명소·숙소]
+${JSON.stringify([...cafes, ...places])}
 
 [출력 형식] 아래 JSON만 출력해, 다른 설명 없이.
 {
@@ -1213,7 +1232,8 @@ async function enhanceWithAI() {
         if (!slot) return;
         if (!slot.item && rs.name) {
           const found = findItemByName(rs.name);
-          if (found) slot.item = found;
+          // [수정] 식사 시간대에 AI가 식당이 아닌 곳을 고르면 반영하지 않음 (코드 차원의 2차 검증)
+          if (found && (!isMealTime(slot.time) || isMealItem(found))) slot.item = found;
         }
         if (slot.item && rs.note) slot.item = { ...slot.item, note: rs.note };
       });
